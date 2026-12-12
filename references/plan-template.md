@@ -36,6 +36,10 @@ Gemini 撰写施工蓝图时使用此结构。既可展示给用户审阅，也�
 ````markdown
 # 变更施工蓝图：<简短任务标题>
 
+## 执行派发
+- 每个独立单元写明 `task_class` 及留给 Codex 判断的事项。Gemini 调用工具时显式传递分类。
+- 仅当位置、接口与步骤、边界行为、验证标准已确定，且无高风险判断时使用 guided。涉及复杂判断统一用 complex。
+
 ## 1. 目标与非目标
 - **目标**：<清晰描述完成后系统应达到的行为与效果>
 - **非目标（严禁触碰）**：<明确列出不该改的模块、不做顺手重构的范围>
@@ -91,7 +95,7 @@ Gemini 撰写施工蓝图时使用此结构。既可展示给用户审阅，也�
 
 ## 3. 中途讨论后的裁决续跑模板
 
-当 Codex 返回 `status: "NEED_DISCUSSION"`，定案后直接传给 `codex_followup(thread_id, action="resume", message=...)`：
+当 Codex 返回 `NEED_DISCUSSION`，按裁决后剩余的工作重新选型。已明确修法且通过五项检查用 `guided`，仍需跨模块排查用 `complex`，原样继续时省略分类。
 
 ```markdown
 # 架构复议裁决（继续执行）
@@ -114,7 +118,7 @@ Gemini 撰写施工蓝图时使用此结构。既可展示给用户审阅，也�
 
 ## 4. Phase 4 返工指令模板
 
-直接传给 `codex_followup(thread_id, action="resume", message=...)`：
+用 `codex_followup(thread_id, action="resume", message=..., task_class=...)` 返工。逐项修补且五项检查通过时用 `guided`，未知根因、重复失败或高风险改动用 `complex`，不按返工次数自动升档。
 
 ```markdown
 # 验收返工清单（第 <n> 轮）

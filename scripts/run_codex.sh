@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fast, telemetry-aware wrapper around `codex exec` for codex-flow:
 # - Uses the lean `codex-flow` overlay profile by default (strips GUI/CUA/office plugin cold-start tax)
-# - Tiers `model_reasoning_effort` automatically by phase (research=medium, exec/resume=high, review=xhigh)
+# - Routes research, execution, explicit rework and review through the same model catalog
 # - Respects user sandbox config by default with `approval_policy=never` (eliminates `--approve-for-me` rejections)
 # - Supports optional JSON Schema structured handoff (`CODEX_STRUCTURED=1`) and multi-job `parallel` fan-out
 # - Redirects verbose JSONL logs to log_file while emitting compact telemetry + session_id to stdout
@@ -20,6 +20,7 @@ DEFAULT_SCHEMA="$SCRIPT_DIR/../references/handoff-schema.json"
 usage() {
   cat <<'EOF' >&2
 Usage:
+  run_codex.sh route    [simple|guided|standard|multi_step|complex|hard] [model]
   run_codex.sh research <workdir> <prompt_file> <out_file> <log_file> [model]
   run_codex.sh exec     <workdir> <prompt_file> <out_file> <log_file> [model]
   run_codex.sh resume   <workdir> <session_id|last> <prompt_file> <out_file> <log_file> [model]
@@ -28,7 +29,10 @@ Usage:
 
 Optional env vars:
   CODEX_PROFILE              Overlay profile name in ~/.codex/<name>.config.toml (default: codex-flow; "none" to disable)
-  CODEX_EFFORT               Override reasoning effort (defaults: research=medium, exec/resume=high, review=xhigh)
+  CODEX_BIN                  Codex executable (default: codex on the wrapper's PATH)
+  CODEX_TASK_CLASS           Task class (research: simple/standard, review: complex/hard, exec: any)
+  CODEX_RESUME_CLASS         Explicit rework class for resume (default: inherit session)
+  CODEX_EFFORT               Override reasoning effort (default: automatic, resume: inherit)
   CODEX_SANDBOX              Explicit sandbox override for `exec` (e.g. workspace-write, danger-full-access)
   CODEX_WORKTREE             If set to 1, pass --worktree on `exec`
   CODEX_STRUCTURED           If set to 1, enforce references/handoff-schema.json via --output-schema
@@ -50,6 +54,7 @@ sid = ""
 cmds = 0
 files = 0
 rejected = 0
+usage = None
 
 try:
     with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -72,6 +77,8 @@ try:
                 thread = obj.get("thread")
                 if not sid and isinstance(thread, dict) and isinstance(thread.get("id"), str):
                     sid = thread["id"]
+            if obj.get("type") == "turn.completed" and isinstance(obj.get("usage"), dict):
+                usage = obj["usage"]
             if obj.get("type") == "item.completed":
                 item = obj.get("item") or {}
                 itype = item.get("type")
@@ -108,12 +115,37 @@ print(f"HANDOFF_STATUS={status}")
 print(f"COMMANDS_RUN={cmds}")
 print(f"FILES_TOUCHED={files}")
 print(f"REJECTED_CMDS={rejected}")
+if usage:
+    print("CODEX_USAGE=" + json.dumps(usage, separators=(",", ":")))
 PY
 }
 
 [ $# -ge 1 ] || usage
 MODE="$1"
 shift
+
+resolve_route() {
+  local args=("$SCRIPT_DIR/model_router.py" "$1")
+  [ -n "$2" ] && args+=("--model=$2")
+  [ -n "${CODEX_EFFORT:-}" ] && args+=("--effort=$CODEX_EFFORT")
+  [ "$3" = "shell" ] && args+=(--shell "--phase=$MODE")
+  python3 "${args[@]}"
+}
+
+select_model() {
+  local selection
+  selection="$(resolve_route "$1" "$2" shell)"
+  {
+    IFS= read -r MODEL
+    IFS= read -r EFFORT
+    IFS= read -r ROUTE_JSON
+  } <<< "$selection"
+}
+
+if [ "$MODE" = "route" ]; then
+  resolve_route "${1:-${CODEX_TASK_CLASS:-standard}}" "${2:-}" json
+  exit 0
+fi
 
 if [ "$MODE" = "parallel" ]; then
   [ $# -ge 1 ] || usage
@@ -149,7 +181,7 @@ if [ "$MODE" = "parallel" ]; then
 fi
 
 PROFILE="${CODEX_PROFILE:-codex-flow}"
-BASE_CMD=(codex)
+BASE_CMD=("${CODEX_BIN:-codex}")
 if [ "$PROFILE" != "none" ] && [ -n "$PROFILE" ] && [ -f "$HOME/.codex/${PROFILE}.config.toml" ]; then
   BASE_CMD+=(-p "$PROFILE")
 else
@@ -172,6 +204,7 @@ if [ -n "$SCHEMA_PATH" ]; then
 fi
 
 EXIT_CODE=0
+ROUTE_JSON=""
 FALLBACK_SESSION=""
 OUT_FILE=""
 LOG_FILE=""
@@ -184,11 +217,12 @@ case "$MODE" in
     PROMPT_FILE="$2"
     OUT_FILE="$3"
     LOG_FILE="$4"
-    MODEL="${5:-}"
-    EFFORT="${CODEX_EFFORT:-medium}"
+    select_model "${CODEX_TASK_CLASS:-standard}" "${5:-}"
     mkdir -p "$(dirname "$OUT_FILE")" "$(dirname "$LOG_FILE")"
 
-    CMD=("${BASE_CMD[@]}" -a never -c "model_reasoning_effort=\"$EFFORT\"" exec -C "$WORKDIR" -s read-only --json -o "$OUT_FILE")
+    CMD=("${BASE_CMD[@]}" -a never)
+    [ -n "$EFFORT" ] && CMD+=(-c "model_reasoning_effort=\"$EFFORT\"")
+    CMD+=(exec -C "$WORKDIR" -s read-only --json -o "$OUT_FILE")
     [ -n "$MODEL" ] && CMD+=(-m "$MODEL")
     [ ${#EXTRA_ARGS[@]} -gt 0 ] && CMD+=("${EXTRA_ARGS[@]}")
     CMD+=(-)
@@ -202,11 +236,12 @@ case "$MODE" in
     PROMPT_FILE="$2"
     OUT_FILE="$3"
     LOG_FILE="$4"
-    MODEL="${5:-}"
-    EFFORT="${CODEX_EFFORT:-high}"
+    select_model "${CODEX_TASK_CLASS:-standard}" "${5:-}"
     mkdir -p "$(dirname "$OUT_FILE")" "$(dirname "$LOG_FILE")"
 
-    CMD=("${BASE_CMD[@]}" -a never -c "model_reasoning_effort=\"$EFFORT\"" exec -C "$WORKDIR" --json -o "$OUT_FILE")
+    CMD=("${BASE_CMD[@]}" -a never)
+    [ -n "$EFFORT" ] && CMD+=(-c "model_reasoning_effort=\"$EFFORT\"")
+    CMD+=(exec -C "$WORKDIR" --json -o "$OUT_FILE")
     if [ -n "${CODEX_SANDBOX:-}" ]; then
       CMD+=(-s "$CODEX_SANDBOX")
     fi
@@ -229,11 +264,16 @@ case "$MODE" in
     OUT_FILE="$4"
     LOG_FILE="$5"
     MODEL="${6:-}"
-    EFFORT="${CODEX_EFFORT:-high}"
+    EFFORT="${CODEX_EFFORT:-}"
+    if [ -n "${CODEX_RESUME_CLASS:-}" ]; then
+      select_model "$CODEX_RESUME_CLASS" "$MODEL"
+    fi
     FALLBACK_SESSION="$TARGET_SESSION"
     mkdir -p "$(dirname "$OUT_FILE")" "$(dirname "$LOG_FILE")"
 
-    CMD=("${BASE_CMD[@]}" -a never -c "model_reasoning_effort=\"$EFFORT\"" exec resume --json -o "$OUT_FILE")
+    CMD=("${BASE_CMD[@]}" -a never)
+    [ -n "$EFFORT" ] && CMD+=(-c "model_reasoning_effort=\"$EFFORT\"")
+    CMD+=(exec resume --json -o "$OUT_FILE")
     [ -n "$MODEL" ] && CMD+=(-m "$MODEL")
     [ ${#SCHEMA_ARGS[@]} -gt 0 ] && CMD+=("${SCHEMA_ARGS[@]}")
     [ ${#EXTRA_ARGS[@]} -gt 0 ] && CMD+=("${EXTRA_ARGS[@]}")
@@ -252,11 +292,13 @@ case "$MODE" in
     OUT_FILE="$2"
     LOG_FILE="$3"
     PROMPT_FILE="${4:-}"
-    MODEL="${5:-}"
-    EFFORT="${CODEX_EFFORT:-xhigh}"
+    select_model "${CODEX_TASK_CLASS:-complex}" "${5:-}"
     mkdir -p "$(dirname "$OUT_FILE")" "$(dirname "$LOG_FILE")"
 
-    CMD=("${BASE_CMD[@]}" -a never -c "model_reasoning_effort=\"$EFFORT\"" exec review --uncommitted --json -o "$OUT_FILE")
+    CMD=("${BASE_CMD[@]}" -a never)
+    [ -n "$EFFORT" ] && CMD+=(-c "model_reasoning_effort=\"$EFFORT\"")
+    [ -n "$MODEL" ] && CMD+=(-c "review_model=\"$MODEL\"")
+    CMD+=(exec review --uncommitted --json -o "$OUT_FILE")
     [ -n "$MODEL" ] && CMD+=(-m "$MODEL")
     [ ${#EXTRA_ARGS[@]} -gt 0 ] && CMD+=("${EXTRA_ARGS[@]}")
 
@@ -279,7 +321,11 @@ DURATION_SEC=$((END_TS - START_TS))
 echo "MODE=$MODE"
 echo "EXIT_CODE=$EXIT_CODE"
 echo "DURATION_SEC=$DURATION_SEC"
+echo "MODEL=$MODEL"
 echo "EFFORT=$EFFORT"
+if [ -n "$ROUTE_JSON" ]; then
+  echo "ROUTE=$ROUTE_JSON"
+fi
 summarize_run "$LOG_FILE" "$OUT_FILE" "$FALLBACK_SESSION"
 echo "OUT_FILE=$OUT_FILE"
 echo "LOG_FILE=$LOG_FILE"

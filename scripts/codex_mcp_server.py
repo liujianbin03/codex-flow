@@ -25,6 +25,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from model_router import EFFORTS, PHASE_CLASSES, TASKS, select_route
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_SCHEMA_PATH = SCRIPT_DIR.parent / "references" / "handoff-schema.json"
 
@@ -101,6 +103,8 @@ class TurnRecord:
     files_changed: List[Dict[str, Any]] = field(default_factory=list)
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     log_path: Optional[Path] = None
+    thread_usage: Optional[Dict[str, int]] = None
+    route: Optional[Dict[str, Any]] = None
 
     def final_text(self) -> str:
         if self.review_output:
@@ -136,6 +140,10 @@ class TurnRecord:
             "failed_commands": failed_cmds[:5],
             "files_changed": self.files_changed,
         }
+        if self.thread_usage:
+            result["thread_token_usage_total"] = self.thread_usage
+        if self.route:
+            result["route"] = self.route
         if self.active_command and self.status == "inProgress":
             result["active_command"] = self.active_command[:240]
         if self.error:
@@ -202,11 +210,8 @@ class CodexAppServerBridge:
         async with self._lock:
             if self._proc is not None and self._proc.returncode is None:
                 return
-            codex_bin = "/opt/homebrew/bin/codex"
-            if not os.path.exists(codex_bin):
-                codex_bin = "codex"
             cmd = [
-                codex_bin,
+                os.environ.get("CODEX_BIN") or "codex",
                 "app-server",
                 "--stdio",
                 "-c",
@@ -390,7 +395,10 @@ class CodexAppServerBridge:
         rec = self._get_or_create_turn_record(thread_id, turn_id)
         self._append_turn_log(rec, method, params)
 
-        if method == "item/started":
+        if method == "thread/tokenUsage/updated":
+            # Cumulative snapshot, not a delta or a billing estimate.
+            rec.thread_usage = (params.get("tokenUsage") or {}).get("total")
+        elif method == "item/started":
             item = params.get("item") or {}
             if item.get("type") == "commandExecution":
                 rec.active_command = item.get("command") or ""
@@ -443,6 +451,28 @@ class CodexAppServerBridge:
         await self.ensure_started()
         return await self._rpc_unlocked(method, params)
 
+    async def _available_pairs(self) -> set:
+        pairs = set()
+        params = {"limit": 100, "includeHidden": False}
+        while True:
+            page = await self.rpc("model/list", params)
+            for model in page["data"]:
+                if not model.get("hidden"):
+                    pairs.update((model["model"], e["reasoningEffort"])
+                                 for e in model["supportedReasoningEfforts"])
+            if not page.get("nextCursor"):
+                return pairs
+            params = dict(params, cursor=page["nextCursor"])
+
+    async def route_exec(self, task_class="standard", model=None, effort=None, phase="exec") -> Dict[str, Any]:
+        available = None
+        if not (model and effort):
+            try:
+                available = await asyncio.wait_for(self._available_pairs(), timeout=8)
+            except (asyncio.TimeoutError, OSError, RuntimeError, KeyError, TypeError, AttributeError):
+                pass  # Older clients can still use their configured defaults.
+        return select_route(task_class, available, model, effort, phase)
+
     async def start_and_run_turn(
         self,
         *,
@@ -450,8 +480,9 @@ class CodexAppServerBridge:
         workdir: str,
         prompt: str,
         sandbox: str,
-        effort: str,
+        effort: Optional[str] = None,
         model: Optional[str] = None,
+        route: Optional[Dict[str, Any]] = None,
         structured_output: bool = False,
         wait_seconds: int = 600,
         thread_id: Optional[str] = None,
@@ -490,10 +521,11 @@ class CodexAppServerBridge:
             "threadId": tid,
             "cwd": workdir_abs,
             "approvalPolicy": "never",
-            "effort": effort,
             "disabledPluginIds": DISABLED_GUI_PLUGINS,
             "input": [{"type": "text", "text": resolved_prompt, "text_elements": []}],
         }
+        if effort:
+            turn_params["effort"] = effort
         if model:
             turn_params["model"] = model
         if structured_output:
@@ -507,6 +539,7 @@ class CodexAppServerBridge:
 
         rec = self._get_or_create_turn_record(tid, turn_id)
         rec.mode = mode
+        rec.route = route
         rec.workdir = workdir_abs
         rec.sandbox = sandbox
 
@@ -531,22 +564,29 @@ class CodexAppServerBridge:
         target_value: Optional[str] = None,
         thread_id: Optional[str] = None,
         wait_seconds: int = 360,
+        task_class: Optional[str] = None,
+        model: Optional[str] = None,
+        effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         await self.ensure_started()
         workdir_abs = str(Path(workdir).expanduser().resolve())
-
+        route = None
         if thread_id:
+            if task_class or model or effort:
+                raise ValueError("Native review on an existing thread inherits its configuration. Omit thread_id to route.")
             tid = thread_id
         else:
-            t_resp = await self.rpc(
-                "thread/start",
-                {
-                    "cwd": workdir_abs,
-                    "approvalPolicy": "never",
-                    "sandbox": "read-only",
-                    "ephemeral": False,
-                },
-            )
+            route = await self.route_exec(task_class or "complex", model, effort, phase="review")
+            # review/start only accepts a thread and a target. Configure the new thread first.
+            params = {"cwd": workdir_abs, "approvalPolicy": "never", "sandbox": "read-only", "ephemeral": False}
+            config = {}
+            if route["model"]:
+                params["model"] = config["review_model"] = route["model"]
+            if route["effort"]:
+                config["model_reasoning_effort"] = route["effort"]
+            if config:
+                params["config"] = config
+            t_resp = await self.rpc("thread/start", params)
             tid = t_resp["thread"]["id"]
 
         self._thread_meta[tid] = {"mode": "review", "workdir": workdir_abs, "sandbox": "read-only"}
@@ -567,6 +607,7 @@ class CodexAppServerBridge:
 
         rec = self._get_or_create_turn_record(rev_tid, turn_id)
         rec.mode = "review"
+        rec.route = route
         rec.workdir = workdir_abs
         rec.sandbox = "read-only"
 
@@ -585,6 +626,8 @@ class CodexAppServerBridge:
         action: str,
         message: Optional[str] = None,
         workdir: Optional[str] = None,
+        task_class: Optional[str] = None,
+        model: Optional[str] = None,
         effort: Optional[str] = None,
         structured_output: bool = True,
         wait_seconds: int = 600,
@@ -643,12 +686,27 @@ class CodexAppServerBridge:
                 t_info = await self.rpc("thread/read", {"threadId": thread_id, "includeTurns": False})
                 resolved_workdir = t_info["thread"]["cwd"]
             sandbox = meta.get("sandbox", "danger-full-access")
+            previous = (latest_rec.route if latest_rec else None) or {}
+            route = previous
+            pins = dict(previous.get("pinned", {}))
+            if model:
+                pins["model"] = model
+            if effort:
+                pins["effort"] = effort
+            if task_class or model:
+                route = await self.route_exec(task_class or previous.get("task_class", "standard"),
+                                              phase="resume", **pins)
+            elif effort:
+                route = {"model": previous.get("model"), "effort": effort,
+                         "pinned": pins, "reason": "resume_override"}
             return await self.start_and_run_turn(
                 mode="resume",
                 workdir=resolved_workdir,
                 prompt=message,
                 sandbox=sandbox,
-                effort=effort or "high",
+                effort=route.get("effort"),
+                model=route.get("model"),
+                route=route or None,
                 structured_output=structured_output,
                 wait_seconds=wait_seconds,
                 thread_id=thread_id,
@@ -688,11 +746,29 @@ class CodexAppServerBridge:
         return out
 
 
+def route_fields(phase: str) -> Dict[str, Any]:
+    classes = PHASE_CLASSES[phase]
+    task = {"type": "string", "enum": list(classes),
+            "description": ". ".join(f"{name}: {TASKS[name]}" for name in classes)}
+    if phase in ("exec", "research"):
+        task["default"] = "standard"
+    return {
+        "task_class": task,
+        "model": {"type": "string", "description": "Optional explicit model constraint."},
+        "effort": {"type": "string", "enum": list(EFFORTS), "description": "Omit for automatic selection."},
+    }
+
+
 TOOLS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "codex_route",
+        "description": "Preview the GPT model, effort, benchmark score and cost for codex_exec without creating a thread.",
+        "inputSchema": {"type": "object", "properties": route_fields("exec")},
+    },
     {
         "name": "codex_research",
         "description": (
-            "Delegate read-only codebase reconnaissance/search to warm local Codex (`sandbox=read-only`, default `effort=medium`). "
+            "Delegate read-only codebase reconnaissance/search to warm local Codex (`sandbox=read-only`, simple for lookup, standard for analysis). "
             "Saves Gemini tokens on broad file scanning and call-chain mapping. Pass prompt directly (or `@/path/to/prompt.md`)."
         ),
         "inputSchema": {
@@ -701,8 +777,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "properties": {
                 "workdir": {"type": "string", "description": "Absolute path to the target repository/directory."},
                 "prompt": {"type": "string", "description": "Research questions and compact output instructions (or `@/abs/path`)."},
-                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"], "default": "medium"},
-                "model": {"type": "string", "description": "Optional model override."},
+                **route_fields("research"),
                 "wait_seconds": {"type": "integer", "default": 300, "description": "Seconds to wait before returning live running status (0 for async background launch)."},
             },
         },
@@ -710,7 +785,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "codex_exec",
         "description": (
-            "Execute a zero-ambiguity architectural blueprint via warm local Codex (`approvalPolicy=never`, default `effort=high`). "
+            "Execute a blueprint via warm local Codex. Pass task_class for benchmark-based model and effort selection. "
             "Returns structured handoff JSON (`DONE` / `NEED_DISCUSSION`), changed files, test verification summary, and `thread_id`. "
             "Set `wait_seconds=0` to launch multiple jobs asynchronously in parallel."
         ),
@@ -720,7 +795,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "properties": {
                 "workdir": {"type": "string", "description": "Absolute path to the target repository/directory."},
                 "plan": {"type": "string", "description": "Full implementation blueprint text, or `@/abs/path/to/plan.md`."},
-                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"], "default": "high"},
+                **route_fields("exec"),
                 "sandbox": {
                     "type": "string",
                     "enum": ["danger-full-access", "workspace-write", "read-only"],
@@ -731,7 +806,6 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "default": True,
                     "description": "Enforce handoff-schema.json structured output.",
                 },
-                "model": {"type": "string", "description": "Optional model override."},
                 "wait_seconds": {
                     "type": "integer",
                     "default": 600,
@@ -744,7 +818,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "name": "codex_followup",
         "description": (
             "Operate on an existing Codex `thread_id`: "
-            "`resume` (send rework checklist or architecture decision to a finished thread), "
+            "`resume` (inherit by default, pass task_class to reclassify a fix or diagnosis), "
             "`steer` (inject real-time course correction into an in-progress turn without restarting), "
             "`wait` (await an async in-progress turn), or `interrupt` (abort an in-progress turn)."
         ),
@@ -756,7 +830,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["resume", "steer", "wait", "interrupt"]},
                 "message": {"type": "string", "description": "Instructions for `resume` or `steer` (text or `@/abs/path`)."},
                 "workdir": {"type": "string", "description": "Optional working directory override for `resume`."},
-                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
+                **route_fields("resume"),
                 "structured_output": {"type": "boolean", "default": True},
                 "wait_seconds": {"type": "integer", "default": 600},
             },
@@ -772,6 +846,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "required": ["workdir"],
             "properties": {
                 "workdir": {"type": "string", "description": "Absolute path to the git repository."},
+                **route_fields("review"),
                 "target_type": {
                     "type": "string",
                     "enum": ["uncommitted", "base_branch", "commit", "custom"],
@@ -781,7 +856,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Branch name for `base_branch`, commit SHA for `commit`, or custom instructions for `custom`.",
                 },
-                "thread_id": {"type": "string", "description": "Optional existing thread_id to run review on."},
+                "thread_id": {"type": "string", "description": "Existing thread inherits its own settings. Omit for routed review (default complex)."},
                 "wait_seconds": {"type": "integer", "default": 360},
             },
         },
@@ -815,27 +890,24 @@ class MCPStdioServer:
             sys.stdout.flush()
 
     async def handle_tool_call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        if name == "codex_research":
-            return await self.bridge.start_and_run_turn(
-                mode="research",
-                workdir=args["workdir"],
-                prompt=args["prompt"],
-                sandbox="read-only",
-                effort=args.get("effort") or "medium",
-                model=args.get("model"),
-                structured_output=False,
-                wait_seconds=int(args.get("wait_seconds", 300)),
+        if name in ("codex_exec", "codex_route", "codex_research"):
+            research = name == "codex_research"
+            mode = "research" if research else "exec"
+            route = await self.bridge.route_exec(
+                args.get("task_class", "standard"), args.get("model"), args.get("effort"), phase=mode
             )
-        if name == "codex_exec":
+            if name == "codex_route":
+                return route
             return await self.bridge.start_and_run_turn(
-                mode="exec",
+                mode=mode,
                 workdir=args["workdir"],
-                prompt=args["plan"],
-                sandbox=args.get("sandbox") or "danger-full-access",
-                effort=args.get("effort") or "high",
-                model=args.get("model"),
-                structured_output=bool(args.get("structured_output", True)),
-                wait_seconds=int(args.get("wait_seconds", 600)),
+                prompt=args["prompt" if research else "plan"],
+                sandbox="read-only" if research else (args.get("sandbox") or "danger-full-access"),
+                effort=route["effort"],
+                model=route["model"],
+                route=route,
+                structured_output=not research and bool(args.get("structured_output", True)),
+                wait_seconds=int(args.get("wait_seconds", 300 if research else 600)),
             )
         if name == "codex_followup":
             return await self.bridge.followup(
@@ -843,6 +915,8 @@ class MCPStdioServer:
                 action=args["action"],
                 message=args.get("message"),
                 workdir=args.get("workdir"),
+                task_class=args.get("task_class"),
+                model=args.get("model"),
                 effort=args.get("effort"),
                 structured_output=bool(args.get("structured_output", True)),
                 wait_seconds=int(args.get("wait_seconds", 600)),
@@ -850,6 +924,9 @@ class MCPStdioServer:
         if name == "codex_review":
             return await self.bridge.run_review(
                 workdir=args["workdir"],
+                task_class=args.get("task_class"),
+                model=args.get("model"),
+                effort=args.get("effort"),
                 target_type=args.get("target_type") or "uncommitted",
                 target_value=args.get("target_value"),
                 thread_id=args.get("thread_id"),
